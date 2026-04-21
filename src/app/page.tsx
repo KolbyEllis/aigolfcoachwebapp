@@ -5,17 +5,49 @@ import type { ProductRecommendation, SessionEntry } from "@/lib/golf";
 import type { ClubProfile } from "@/lib/clubs";
 import { DEFAULT_CLUBS } from "@/lib/clubs";
 
-async function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
+async function fileToBase64Compressed(file: File): Promise<{ base64: string; mimeType: string }> {
+  if (!file.type.startsWith("image/")) {
+    throw new Error("Please upload an image file.");
+  }
+
+  const originalDataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = () => {
-      const raw = String(reader.result || "");
-      const base64 = raw.split(",")[1] || "";
-      resolve(base64);
-    };
+    reader.onload = () => resolve(String(reader.result || ""));
     reader.onerror = () => reject(new Error("Could not read file"));
     reader.readAsDataURL(file);
   });
+
+  const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Could not load image"));
+    img.src = originalDataUrl;
+  });
+
+  const maxSize = 1600;
+  const scale = Math.min(1, maxSize / Math.max(image.width, image.height));
+  const width = Math.max(1, Math.round(image.width * scale));
+  const height = Math.max(1, Math.round(image.height * scale));
+
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Could not process image");
+  ctx.drawImage(image, 0, 0, width, height);
+
+  const compressedDataUrl = canvas.toDataURL("image/jpeg", 0.8);
+  const base64 = compressedDataUrl.split(",")[1] || "";
+  return { base64, mimeType: "image/jpeg" };
+}
+
+async function parseApiResponse(res: Response): Promise<Record<string, unknown>> {
+  const contentType = res.headers.get("content-type") || "";
+  if (contentType.includes("application/json")) {
+    return (await res.json()) as Record<string, unknown>;
+  }
+  const text = await res.text();
+  throw new Error(`Server returned non-JSON response (${res.status}). ${text.slice(0, 120)}`);
 }
 
 export default function Home() {
@@ -98,15 +130,16 @@ export default function Home() {
     setLoading(true);
     setError(null);
     try {
-      const imageBase64 = await fileToBase64(file);
+      const { base64: imageBase64, mimeType } = await fileToBase64Compressed(file);
       const res = await fetch("/api/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ clubId, imageBase64 }),
+        body: JSON.stringify({ clubId, imageBase64, mimeType }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Analysis failed");
-      setSessions((prev) => [data.entry, ...prev]);
+      const data = await parseApiResponse(res);
+      if (!res.ok) throw new Error((data.error as string) || "Analysis failed");
+      const entry = data.entry as SessionEntry;
+      setSessions((prev) => [entry, ...prev]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unexpected error");
     } finally {

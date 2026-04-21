@@ -8,6 +8,7 @@ export const runtime = "nodejs";
 const schema = z.object({
   clubId: z.string().min(2),
   imageBase64: z.string().min(20),
+  mimeType: z.string().optional(),
 });
 
 function numberOrZero(value: unknown): number {
@@ -15,7 +16,7 @@ function numberOrZero(value: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-async function extractMetricsWithVision(imageBase64: string): Promise<ShotMetrics> {
+async function extractMetricsWithVision(imageBase64: string, mimeType: string): Promise<ShotMetrics> {
   const key = process.env.OPENAI_API_KEY;
   if (!key) {
     throw new Error("Missing OPENAI_API_KEY");
@@ -46,7 +47,7 @@ Use 0 when unreadable.`;
           { type: "input_text", text: prompt },
           {
             type: "input_image",
-            image_url: `data:image/png;base64,${imageBase64}`,
+            image_url: `data:${mimeType};base64,${imageBase64}`,
             detail: "auto",
           },
         ],
@@ -55,7 +56,11 @@ Use 0 when unreadable.`;
   });
 
   const text = response.output_text;
-  const parsed = JSON.parse(text);
+  const jsonCandidate = text.match(/\{[\s\S]*\}/)?.[0];
+  if (!jsonCandidate) {
+    throw new Error("Could not parse extracted metrics from model response.");
+  }
+  const parsed = JSON.parse(jsonCandidate);
 
   return {
     carryDistance: numberOrZero(parsed.carryDistance),
@@ -74,13 +79,14 @@ Use 0 when unreadable.`;
 export async function POST(request: Request) {
   try {
     const body = await request.json();
-    const { clubId, imageBase64 } = schema.parse(body);
+    const { clubId, imageBase64, mimeType } = schema.parse(body);
     const history = await getSessions();
     const bag = await getBag();
     const club = bag.find((item) => item.id === clubId);
     if (!club) throw new Error("Invalid club selection");
 
-    const metrics = await extractMetricsWithVision(imageBase64);
+    const normalizedMime = mimeType && mimeType.startsWith("image/") ? mimeType : "image/jpeg";
+    const metrics = await extractMetricsWithVision(imageBase64, normalizedMime);
     const analysis = buildAnalysis(club.name, metrics, history, club);
 
     const entry: SessionEntry = {
@@ -97,6 +103,6 @@ export async function POST(request: Request) {
     return Response.json({ entry });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
-    return Response.json({ error: message }, { status: 400 });
+    return Response.json({ error: message }, { status: 500 });
   }
 }
